@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One step of the release workflow (release.yml): runs the command with its
+# One step of a release workflow (release.yml, play.yml): runs the command with its
 # whole output in a log file, never in the public run log, which shows only
 # the step's name, passed or failed, and how long it took. The logs are
 # sealed for us at the end of each job (seal-logs.sh). Job summaries and the

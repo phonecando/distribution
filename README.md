@@ -52,6 +52,11 @@ APKs, and only then, after one of us approves, signs, attests and publishes.
 The workflow's steps are all here to read; what each step runs lives in the
 app's code.
 
+`play.yml` builds the Google Play app bundle the same way, from a version
+already released here, and publishes nothing: after the same approval it
+signs the bundle with our Play upload key, attests it and keeps it as the
+run's artifact for us to upload to Google Play.
+
 ## Bugs, ideas and questions
 
 Something wrong with a release itself (a download that's broken or missing,

@@ -1,0 +1,429 @@
+name: Play
+
+# The only place PhoneCanDo's Google Play app bundle is built and signed. It
+# is release.yml's sibling: the same checkout of our private app at the
+# commit asked for, with phonecando/phone-control at the commit the app pins
+# (on phone-control's main), and the same gate. The app's tree must be at a
+# version release.yml has published (app.json, after
+# `./manage release sync <version>`), since the Play build links that
+# release's sources-<version>. What each step does is in the app's code
+# (`./manage release --ci play-*`); here are only the steps and the
+# attestation. Nothing is published: the signed bundle is this run's
+# artifact, uploaded in the Play Console by hand.
+#
+#   prepare  the app's commit, the phone-control commit it pins, the gate's
+#            jobs, and that the version's sources are published (a
+#            rehearsal goes on without them)
+#   gate     every check the app has, fast and full, in parallel jobs
+#   build    stage what the bundle ships (each binary checked by the hash
+#            the app's tree pins), build it unsigned, seal it for the sign
+#            job (RELEASE_STAGE_KEY); runs beside the gate
+#   sign     once the gate is green: open it, sign it with jarsigner. publish
+#            on: with our Play upload key, attest it and keep it as the
+#            run's play-bundle artifact. publish off (a rehearsal): with a
+#            throwaway key, nothing attested or kept
+#
+# The environments are release.yml's: prepare, gate and build in
+# `private-read`, sign in `release` (a required reviewer), which also holds
+# the Play upload key's four secrets (PHONECANDO_PLAY_UPLOAD_STORE_BASE64,
+# _STORE_PASSWORD, _KEY_ALIAS, _KEY_PASSWORD) and, if set, the variable
+# PHONECANDO_PLAY_UPLOAD_CERT_SHA256 that pins the signer's check to the
+# upload certificate. A job's steps print only their name and passed or
+# failed; their output is sealed with age for us (.github/release/) and kept
+# 7 days as an artifact. Inputs reach the shell only through env, never
+# pasted into a script.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The published release to build for Play, e.g. 1.0.0 (app.json must be at it)
+        required: true
+        type: string
+      publish:
+        description: Sign with our Play upload key, attest and keep the bundle. Off is a rehearsal (a throwaway key, nothing kept)
+        required: false
+        default: false
+        type: boolean
+      ref:
+        description: The app repository's branch or commit to build
+        required: false
+        default: prod
+        type: string
+
+permissions:
+  contents: read
+
+# One Play build at a time.
+concurrency:
+  group: play
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  APP_OWNER: krishna-kush
+  APP_REPO: PhoneCanDo
+  PHONE_CONTROL: phonecando/phone-control
+
+jobs:
+  prepare:
+    name: prepare
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: private-read
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      jobs: ${{ steps.plan.outputs.jobs }}
+      phone-control: ${{ steps.pin.outputs.phone-control }}
+    env:
+      RELEASE_JOB: prepare
+    steps:
+      - name: This repository's release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: distribution
+          persist-credentials: false
+      - name: App token (read-only)
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.PRIVATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PRIVATE_APP_KEY }}
+          owner: ${{ env.APP_OWNER }}
+          repositories: ${{ env.APP_REPO }}
+          permission-contents: read
+      - name: Check out the app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.APP_OWNER }}/${{ env.APP_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ steps.token.outputs.token }}
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The phone-control commit the app pins
+        id: pin
+        run: bash distribution/.github/release/pin.sh read app
+      - name: Check out phone-control at it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.PHONE_CONTROL }}
+          ref: ${{ steps.pin.outputs.phone-control }}
+          path: app/phone-control
+          fetch-depth: 0
+          persist-credentials: false
+      - name: That commit is on phone-control's main
+        env:
+          PINNED: ${{ steps.pin.outputs.phone-control }}
+        run: bash distribution/.github/release/pin.sh verify app "$PINNED"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: plan
+        id: plan
+        working-directory: app
+        run: bash ../distribution/.github/release/step.sh plan ./manage release --ci plan
+      # This repository's own releases: the token of this run reads them.
+      - name: ready
+        working-directory: app
+        env:
+          VERSION: ${{ inputs.version }}
+          PUBLISH: ${{ inputs.publish }}
+          GITHUB_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash ../distribution/.github/release/step.sh ready ./manage release --ci play-ready
+      - name: Seal the logs
+        if: ${{ always() }}
+        run: bash distribution/.github/release/seal-logs.sh "$RUNNER_TEMP/sealed"
+      - name: Upload the sealed logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: play-logs-prepare
+          path: ${{ runner.temp }}/sealed/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  gate:
+    name: gate ${{ matrix.n }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    environment: private-read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.jobs) }}
+    env:
+      RELEASE_JOB: gate-${{ matrix.n }}
+    steps:
+      - name: This repository's release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: distribution
+          persist-credentials: false
+      - name: App token (read-only)
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.PRIVATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PRIVATE_APP_KEY }}
+          owner: ${{ env.APP_OWNER }}
+          repositories: ${{ env.APP_REPO }}
+          permission-contents: read
+      - name: Check out the app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.APP_OWNER }}/${{ env.APP_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ steps.token.outputs.token }}
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out phone-control at the commit the app pins
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.PHONE_CONTROL }}
+          ref: ${{ needs.prepare.outputs.phone-control }}
+          path: app/phone-control
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: app/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      # No Gradle cache: a cache here could be restored by another workflow.
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-disabled: true
+      - name: checks
+        working-directory: app
+        env:
+          N: ${{ matrix.n }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash ../distribution/.github/release/step.sh checks ./manage release --ci gate "$N"
+      - name: Seal the logs
+        if: ${{ always() }}
+        run: bash distribution/.github/release/seal-logs.sh "$RUNNER_TEMP/sealed"
+      - name: Upload the sealed logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: play-logs-gate-${{ matrix.n }}
+          path: ${{ runner.temp }}/sealed/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  build:
+    name: build (no key)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    environment: private-read
+    outputs:
+      stage-sha256: ${{ steps.build.outputs.stage-sha256 }}
+    env:
+      RELEASE_JOB: build
+    steps:
+      - name: This repository's release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: distribution
+          persist-credentials: false
+      - name: App token (read-only)
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.PRIVATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PRIVATE_APP_KEY }}
+          owner: ${{ env.APP_OWNER }}
+          repositories: ${{ env.APP_REPO }}
+          permission-contents: read
+          # The Default image's lock names the lre-image run that built it:
+          # staging checks that run was green.
+          permission-actions: read
+      - name: Check out the app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.APP_OWNER }}/${{ env.APP_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ steps.token.outputs.token }}
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out phone-control at the commit the app pins
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.PHONE_CONTROL }}
+          ref: ${{ needs.prepare.outputs.phone-control }}
+          path: app/phone-control
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: app/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-disabled: true
+      - name: build
+        id: build
+        working-directory: app
+        env:
+          VERSION: ${{ inputs.version }}
+          GITHUB_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          STAGE_SECRET: ${{ secrets.RELEASE_STAGE_KEY }}
+        run: bash ../distribution/.github/release/step.sh build ./manage release --ci play-build "$RUNNER_TEMP/play.sealed"
+      - name: Upload the sealed bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: play-stage
+          path: ${{ runner.temp }}/play.sealed
+          retention-days: 1
+          if-no-files-found: error
+      - name: Seal the logs
+        if: ${{ always() }}
+        run: bash distribution/.github/release/seal-logs.sh "$RUNNER_TEMP/sealed"
+      - name: Upload the sealed logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: play-logs-build
+          path: ${{ runner.temp }}/sealed/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  sign:
+    name: ${{ inputs.publish && 'sign with the upload key and attest' || 'sign (rehearsal)' }}
+    needs: [prepare, gate, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      # Deleting the sealed bundle once signed.
+      actions: write
+      # Attesting the signed bundle: a Sigstore certificate for this run,
+      # the attestation and its storage record.
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      RELEASE_JOB: sign
+    steps:
+      - name: This repository's release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: distribution
+          persist-credentials: false
+      - name: App token (read-only)
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.PRIVATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PRIVATE_APP_KEY }}
+          owner: ${{ env.APP_OWNER }}
+          repositories: ${{ env.APP_REPO }}
+          permission-contents: read
+      - name: Check out the app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.APP_OWNER }}/${{ env.APP_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ steps.token.outputs.token }}
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out phone-control at the commit the app pins
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.PHONE_CONTROL }}
+          ref: ${{ needs.prepare.outputs.phone-control }}
+          path: app/phone-control
+          persist-credentials: false
+      # Node only: no package install, so no third-party code runs next to
+      # the key. jarsigner and keytool are the runner's own JDK's.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Download the sealed bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: play-stage
+          path: ${{ runner.temp }}/stage
+      # The upload key's secrets reach only a run that publishes; a
+      # rehearsal makes its own throwaway key.
+      - name: sign
+        working-directory: app
+        env:
+          VERSION: ${{ inputs.version }}
+          PUBLISH: ${{ inputs.publish }}
+          GITHUB_REPO: ${{ github.repository }}
+          STAGE_SECRET: ${{ secrets.RELEASE_STAGE_KEY }}
+          STAGE_SHA256: ${{ needs.build.outputs.stage-sha256 }}
+          RELEASE_OUT: ${{ runner.temp }}/play-out
+          PHONECANDO_PLAY_UPLOAD_STORE_BASE64: ${{ inputs.publish && secrets.PHONECANDO_PLAY_UPLOAD_STORE_BASE64 || '' }}
+          PHONECANDO_PLAY_UPLOAD_STORE_PASSWORD: ${{ inputs.publish && secrets.PHONECANDO_PLAY_UPLOAD_STORE_PASSWORD || '' }}
+          PHONECANDO_PLAY_UPLOAD_KEY_ALIAS: ${{ inputs.publish && secrets.PHONECANDO_PLAY_UPLOAD_KEY_ALIAS || '' }}
+          PHONECANDO_PLAY_UPLOAD_KEY_PASSWORD: ${{ inputs.publish && secrets.PHONECANDO_PLAY_UPLOAD_KEY_PASSWORD || '' }}
+          PHONECANDO_PLAY_UPLOAD_CERT_SHA256: ${{ inputs.publish && vars.PHONECANDO_PLAY_UPLOAD_CERT_SHA256 || '' }}
+        run: bash ../distribution/.github/release/step.sh sign ./manage release --ci play-sign "$RUNNER_TEMP/stage/play.sealed"
+      # The exact bundle kept: anyone can check it with
+      # `gh attestation verify <file> --repo <this repo>`.
+      - name: Attest the bundle
+        if: ${{ inputs.publish }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/play-out/*.aab
+      - name: Keep the bundle
+        if: ${{ inputs.publish }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: play-bundle
+          path: ${{ runner.temp }}/play-out/
+          retention-days: 7
+          if-no-files-found: error
+      # Sealed, but no reason to keep it once signed, or once failed.
+      - name: Delete the sealed bundle
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ids="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            -q '.artifacts[] | select(.name == "play-stage") | .id')"
+          for id in $ids; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"; done
+      - name: Seal the logs
+        if: ${{ always() }}
+        run: bash distribution/.github/release/seal-logs.sh "$RUNNER_TEMP/sealed"
+      - name: Upload the sealed logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: play-logs-sign
+          path: ${{ runner.temp }}/sealed/
+          retention-days: 7
+          if-no-files-found: ignore
