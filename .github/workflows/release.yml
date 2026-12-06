@@ -421,13 +421,19 @@ jobs:
         with:
           subject-path: ${{ runner.temp }}/release-out/*
       # Only once attested, so a published release never names an
-      # attestation that is not there.
+      # attestation that is not there. The source-only release goes first,
+      # a prerelease never Latest, so v<version> stays the newest one; a
+      # release with no GPL sources has none.
       - name: Publish
         if: ${{ inputs.publish }}
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
-        run: gh release edit "v$VERSION" --draft=false -R "$GITHUB_REPOSITORY"
+        run: |
+          if gh release view "sources-$VERSION" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release edit "sources-$VERSION" --draft=false --prerelease --latest=false -R "$GITHUB_REPOSITORY"
+          fi
+          gh release edit "v$VERSION" --draft=false -R "$GITHUB_REPOSITORY"
       # Sealed, but no reason to keep it once signed, or once failed.
       - name: Delete the sealed stage
         if: ${{ always() }}
