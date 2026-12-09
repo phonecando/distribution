@@ -19,8 +19,10 @@ name: Release
 #   sign     once the gate is green: open the stage, sign. publish on: with
 #            our key, upload the draft, attest the APKs, the staged binaries'
 #            SHA256SUMS and the phone-control commit they were built with,
-#            publish. publish off (a rehearsal): with a throwaway key,
-#            nothing attested or uploaded
+#            keep the build's symbols sealed for us (an artifact
+#            ./manage release fetches and deletes), publish. publish off
+#            (a rehearsal): with a throwaway key, nothing attested or
+#            uploaded
 #
 # Two environments, one approval. prepare, gate and build run in
 # `private-read` (no reviewer, main only): the GitHub App that reads the
@@ -420,6 +422,24 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/release-out/*
+      # R8's mapping and the Hermes source maps, which read this release's
+      # crash reports back into the app's code: sealed with age to our key
+      # (.github/release/seal.sh), never in the clear, and kept as an
+      # artifact only until `./manage release` takes them home and deletes
+      # it (90 days, for a fetch that has to be tried again).
+      - name: Seal the symbols
+        if: ${{ inputs.publish }}
+        env:
+          VERSION: ${{ inputs.version }}
+        run: bash distribution/.github/release/seal.sh "app/dist/release/v$VERSION/symbols" "$RUNNER_TEMP/symbols/release-symbols.tar.gz.age"
+      - name: Keep the sealed symbols
+        if: ${{ inputs.publish }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-symbols
+          path: ${{ runner.temp }}/symbols/
+          retention-days: 90
+          if-no-files-found: error
       # Only once attested, so a published release never names an
       # attestation that is not there. The source-only release goes first,
       # a prerelease never Latest, so v<version> stays the newest one; a
