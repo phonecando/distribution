@@ -1,0 +1,590 @@
+name: OTA
+
+# The only place PhoneCanDo's JS-only patches are made, and the only thing
+# that changes a release's ota.json after release.yml wrote it. A patch
+# replaces the JS (with its images and the Dashboard web build) of the APKs
+# of one published release, v<version>, per channel (full, lite, play);
+# native code never changes by a patch. It is release.yml's sibling: the
+# same checkout of our private app at the commit asked for, with
+# phonecando/phone-control at the commit the app pins (on phone-control's
+# main), the same gate (its fast checks: a patch is JS) and the same
+# approval. What each step does is in the app's code
+# (`./manage release --ci ota-*`); here are only the steps, the
+# attestation and the uploads.
+#
+#   prepare  the app's commit, the phone-control commit it pins, the
+#            inputs, and: a patch's tree is at the published release with
+#            the native fingerprint its ota.json holds (else a patch could
+#            not fit the APKs), each channel's next patch number, the
+#            gate's jobs; a revoke names a patch the release has
+#   gate     the app's fast checks, in parallel jobs (a patch only)
+#   build    each channel's JS by the APK build's own Gradle bundle task,
+#            play's audited, each packed into its patch zip, sealed for the
+#            sign job with its source map (a patch only)
+#   sign     once the gate is green: sign each zip (urgent: the signed
+#            message says so, and ota.json's entry). publish on: with our
+#            OTA key, attest the zips and the new ota.json, keep the source
+#            maps sealed for us, upload the zips, then replace ota.json.
+#            publish off (a rehearsal): a throwaway key, nothing attested
+#            or uploaded
+#   revoke   ota.json with one patch revoked (phones stop running it);
+#            publish on: attest it and replace ota.json
+#
+# The environments are release.yml's: prepare, gate and build in
+# `private-read`, sign and revoke in `release` (a required reviewer), which
+# also holds PHONECANDO_OTA_SIGNING_KEY, the OTA key's private half (a
+# PKCS8 PEM; its public half is built into the APKs). A job's steps print
+# only their name and passed or failed; their output is sealed with age for
+# us (.github/release/) and kept 7 days as an artifact. Inputs reach the
+# shell only through env, never pasted into a script.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The published release to patch, e.g. 2.0.1 (the app's app.json must be at it)
+        required: true
+        type: string
+      action:
+        description: patch (build and ship one) or revoke (stop one)
+        required: false
+        default: patch
+        type: choice
+        options: [patch, revoke]
+      notes:
+        description: A patch's notes, what changed (1 to 500 characters)
+        required: false
+        default: ''
+        type: string
+      channels:
+        description: A patch's channels, comma-separated
+        required: false
+        default: full,lite,play
+        type: string
+      rollout:
+        description: A patch's rollout, percent of phones (1 to 100)
+        required: false
+        default: '100'
+        type: string
+      urgent:
+        description: A patch phones restart into quietly (in the background or at the next start), no offer; signed as urgent
+        required: false
+        default: false
+        type: boolean
+      revoke:
+        description: A revoke's patch, <channel>:<patch>, e.g. full:2
+        required: false
+        default: ''
+        type: string
+      publish:
+        description: Sign with our OTA key, attest and upload. Off is a rehearsal (a throwaway key, nothing uploaded)
+        required: false
+        default: false
+        type: boolean
+      ref:
+        description: The app repository's branch or commit to build from
+        required: false
+        default: prod
+        type: string
+
+permissions:
+  contents: read
+
+# One change to a release's ota.json at a time; never cancel one halfway
+# through its uploads.
+concurrency:
+  group: ota
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  APP_OWNER: krishna-kush
+  APP_REPO: PhoneCanDo
+  PHONE_CONTROL: phonecando/phone-control
+
+jobs:
+  prepare:
+    name: prepare
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: private-read
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      jobs: ${{ steps.plan.outputs.jobs }}
+      native: ${{ steps.plan.outputs.native }}
+      patches: ${{ steps.plan.outputs.patches }}
+      phone-control: ${{ steps.pin.outputs.phone-control }}
+    env:
+      RELEASE_JOB: prepare
+    steps:
+      - name: This repository's release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: distribution
+          persist-credentials: false
+      - name: App token (read-only)
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.PRIVATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PRIVATE_APP_KEY }}
+          owner: ${{ env.APP_OWNER }}
+          repositories: ${{ env.APP_REPO }}
+          permission-contents: read
+      - name: Check out the app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.APP_OWNER }}/${{ env.APP_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ steps.token.outputs.token }}
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The phone-control commit the app pins
+        id: pin
+        run: bash distribution/.github/release/pin.sh read app
+      - name: Check out phone-control at it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.PHONE_CONTROL }}
+          ref: ${{ steps.pin.outputs.phone-control }}
+          path: app/phone-control
+          fetch-depth: 0
+          persist-credentials: false
+      - name: That commit is on phone-control's main
+        env:
+          PINNED: ${{ steps.pin.outputs.phone-control }}
+        run: bash distribution/.github/release/pin.sh verify app "$PINNED"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      # This repository's own releases: the token of this run reads them.
+      - name: plan
+        id: plan
+        working-directory: app
+        env:
+          VERSION: ${{ inputs.version }}
+          ACTION: ${{ inputs.action }}
+          NOTES: ${{ inputs.notes }}
+          CHANNELS: ${{ inputs.channels }}
+          ROLLOUT: ${{ inputs.rollout }}
+          URGENT: ${{ inputs.urgent }}
+          REVOKE: ${{ inputs.revoke }}
+          PUBLISH: ${{ inputs.publish }}
+          GITHUB_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash ../distribution/.github/release/step.sh plan ./manage release --ci ota-plan
+      - name: Seal the logs
+        if: ${{ always() }}
+        run: bash distribution/.github/release/seal-logs.sh "$RUNNER_TEMP/sealed"
+      - name: Upload the sealed logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ota-logs-prepare
+          path: ${{ runner.temp }}/sealed/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  gate:
+    name: gate ${{ matrix.n }}
+    needs: prepare
+    if: inputs.action == 'patch'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    environment: private-read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.jobs) }}
+    env:
+      RELEASE_JOB: gate-${{ matrix.n }}
+    steps:
+      - name: This repository's release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: distribution
+          persist-credentials: false
+      - name: App token (read-only)
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.PRIVATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PRIVATE_APP_KEY }}
+          owner: ${{ env.APP_OWNER }}
+          repositories: ${{ env.APP_REPO }}
+          permission-contents: read
+      - name: Check out the app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.APP_OWNER }}/${{ env.APP_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ steps.token.outputs.token }}
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out phone-control at the commit the app pins
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.PHONE_CONTROL }}
+          ref: ${{ needs.prepare.outputs.phone-control }}
+          path: app/phone-control
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: app/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      # No Gradle cache: a cache here could be restored by another workflow.
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-disabled: true
+      - name: checks
+        working-directory: app
+        env:
+          N: ${{ matrix.n }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash ../distribution/.github/release/step.sh checks ./manage release --ci ota-gate "$N"
+      - name: Seal the logs
+        if: ${{ always() }}
+        run: bash distribution/.github/release/seal-logs.sh "$RUNNER_TEMP/sealed"
+      - name: Upload the sealed logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ota-logs-gate-${{ matrix.n }}
+          path: ${{ runner.temp }}/sealed/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  build:
+    name: build (no key)
+    needs: prepare
+    if: inputs.action == 'patch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: private-read
+    outputs:
+      stage-sha256: ${{ steps.build.outputs.stage-sha256 }}
+    env:
+      RELEASE_JOB: build
+    steps:
+      - name: This repository's release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: distribution
+          persist-credentials: false
+      - name: App token (read-only)
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.PRIVATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PRIVATE_APP_KEY }}
+          owner: ${{ env.APP_OWNER }}
+          repositories: ${{ env.APP_REPO }}
+          permission-contents: read
+      - name: Check out the app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.APP_OWNER }}/${{ env.APP_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ steps.token.outputs.token }}
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out phone-control at the commit the app pins
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.PHONE_CONTROL }}
+          ref: ${{ needs.prepare.outputs.phone-control }}
+          path: app/phone-control
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: app/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-disabled: true
+      - name: build
+        id: build
+        working-directory: app
+        env:
+          VERSION: ${{ inputs.version }}
+          ACTION: ${{ inputs.action }}
+          NOTES: ${{ inputs.notes }}
+          CHANNELS: ${{ inputs.channels }}
+          ROLLOUT: ${{ inputs.rollout }}
+          URGENT: ${{ inputs.urgent }}
+          PUBLISH: ${{ inputs.publish }}
+          GITHUB_REPO: ${{ github.repository }}
+          NATIVE: ${{ needs.prepare.outputs.native }}
+          PATCHES: ${{ needs.prepare.outputs.patches }}
+          STAGE_SECRET: ${{ secrets.RELEASE_STAGE_KEY }}
+        run: bash ../distribution/.github/release/step.sh build ./manage release --ci ota-build "$RUNNER_TEMP/ota.sealed"
+      - name: Upload the sealed stage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ota-stage
+          path: ${{ runner.temp }}/ota.sealed
+          retention-days: 1
+          if-no-files-found: error
+      - name: Seal the logs
+        if: ${{ always() }}
+        run: bash distribution/.github/release/seal-logs.sh "$RUNNER_TEMP/sealed"
+      - name: Upload the sealed logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ota-logs-build
+          path: ${{ runner.temp }}/sealed/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  sign:
+    name: ${{ inputs.publish && 'sign, attest and upload' || 'sign (rehearsal)' }}
+    needs: [prepare, gate, build]
+    if: inputs.action == 'patch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      # The zips and ota.json on the release.
+      contents: write
+      # Deleting the sealed stage once signed.
+      actions: write
+      # Attesting the zips and ota.json: a Sigstore certificate for this
+      # run, the attestation and its storage record.
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      RELEASE_JOB: sign
+    steps:
+      - name: This repository's release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: distribution
+          persist-credentials: false
+      - name: App token (read-only)
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.PRIVATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PRIVATE_APP_KEY }}
+          owner: ${{ env.APP_OWNER }}
+          repositories: ${{ env.APP_REPO }}
+          permission-contents: read
+      - name: Check out the app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.APP_OWNER }}/${{ env.APP_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ steps.token.outputs.token }}
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out phone-control at the commit the app pins
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.PHONE_CONTROL }}
+          ref: ${{ needs.prepare.outputs.phone-control }}
+          path: app/phone-control
+          persist-credentials: false
+      # Node only: no package install, so no third-party code runs next to the key.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Download the sealed stage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ota-stage
+          path: ${{ runner.temp }}/stage
+      # The OTA key reaches only a run that publishes; a rehearsal makes
+      # its own throwaway key.
+      - name: sign
+        working-directory: app
+        env:
+          VERSION: ${{ inputs.version }}
+          ACTION: ${{ inputs.action }}
+          NOTES: ${{ inputs.notes }}
+          CHANNELS: ${{ inputs.channels }}
+          ROLLOUT: ${{ inputs.rollout }}
+          URGENT: ${{ inputs.urgent }}
+          PUBLISH: ${{ inputs.publish }}
+          GITHUB_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          NATIVE: ${{ needs.prepare.outputs.native }}
+          PATCHES: ${{ needs.prepare.outputs.patches }}
+          STAGE_SECRET: ${{ secrets.RELEASE_STAGE_KEY }}
+          STAGE_SHA256: ${{ needs.build.outputs.stage-sha256 }}
+          RELEASE_OUT: ${{ runner.temp }}/ota-out
+          SYMBOLS_OUT: ${{ runner.temp }}/ota-symbols
+          PHONECANDO_OTA_SIGNING_KEY: ${{ inputs.publish && secrets.PHONECANDO_OTA_SIGNING_KEY || '' }}
+        run: bash ../distribution/.github/release/step.sh sign ./manage release --ci ota-sign "$RUNNER_TEMP/stage/ota.sealed"
+      # The exact files uploaded next: anyone can check a download with
+      # `gh attestation verify <file> --repo <this repo>`.
+      - name: Attest the patches and ota.json
+        if: ${{ inputs.publish }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/ota-out/*
+      # The Hermes source maps, which read crash reports from a patch back
+      # into the app's code: sealed with age to our key, never in the clear,
+      # kept only until `./manage release ota` takes them home and deletes
+      # the artifact.
+      - name: Seal the source maps
+        if: ${{ inputs.publish }}
+        run: bash distribution/.github/release/seal.sh "$RUNNER_TEMP/ota-symbols" "$RUNNER_TEMP/ota-symbols-sealed/ota-symbols.tar.gz.age"
+      - name: Keep the sealed source maps
+        if: ${{ inputs.publish }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ota-symbols
+          path: ${{ runner.temp }}/ota-symbols-sealed/
+          retention-days: 90
+          if-no-files-found: error
+      # The zips first (new names: an upload never replaces one), then
+      # ota.json, so a phone never reads of a patch that is not there yet.
+      - name: Upload
+        if: ${{ inputs.publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          zips=("$RUNNER_TEMP"/ota-out/*.zip)
+          [ "${#zips[@]}" -gt 0 ] || { echo "no patch to upload" >&2; exit 1; }
+          gh release upload "v$VERSION" "${zips[@]}" -R "$GITHUB_REPOSITORY"
+          gh release upload "v$VERSION" "$RUNNER_TEMP/ota-out/ota.json" --clobber -R "$GITHUB_REPOSITORY"
+      # Sealed, but no reason to keep it once signed, or once failed.
+      - name: Delete the sealed stage
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ids="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            -q '.artifacts[] | select(.name == "ota-stage") | .id')"
+          for id in $ids; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"; done
+      - name: Seal the logs
+        if: ${{ always() }}
+        run: bash distribution/.github/release/seal-logs.sh "$RUNNER_TEMP/sealed"
+      - name: Upload the sealed logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ota-logs-sign
+          path: ${{ runner.temp }}/sealed/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  revoke:
+    name: ${{ inputs.publish && 'revoke, attest and upload' || 'revoke (rehearsal)' }}
+    needs: prepare
+    if: inputs.action == 'revoke'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      RELEASE_JOB: revoke
+    steps:
+      - name: This repository's release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: distribution
+          persist-credentials: false
+      - name: App token (read-only)
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.PRIVATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PRIVATE_APP_KEY }}
+          owner: ${{ env.APP_OWNER }}
+          repositories: ${{ env.APP_REPO }}
+          permission-contents: read
+      - name: Check out the app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.APP_OWNER }}/${{ env.APP_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ steps.token.outputs.token }}
+          path: app
+          persist-credentials: false
+      - name: Check out phone-control at the commit the app pins
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.PHONE_CONTROL }}
+          ref: ${{ needs.prepare.outputs.phone-control }}
+          path: app/phone-control
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: revoke
+        working-directory: app
+        env:
+          VERSION: ${{ inputs.version }}
+          ACTION: ${{ inputs.action }}
+          REVOKE: ${{ inputs.revoke }}
+          PUBLISH: ${{ inputs.publish }}
+          GITHUB_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_OUT: ${{ runner.temp }}/ota-out
+        run: bash ../distribution/.github/release/step.sh revoke ./manage release --ci ota-revoke
+      - name: Is there an ota.json to upload
+        id: out
+        run: |
+          if [ -f "$RUNNER_TEMP/ota-out/ota.json" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Attest ota.json
+        if: ${{ inputs.publish && steps.out.outputs.changed == 'true' }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/ota-out/ota.json
+      - name: Upload
+        if: ${{ inputs.publish && steps.out.outputs.changed == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: gh release upload "v$VERSION" "$RUNNER_TEMP/ota-out/ota.json" --clobber -R "$GITHUB_REPOSITORY"
+      - name: Seal the logs
+        if: ${{ always() }}
+        run: bash distribution/.github/release/seal-logs.sh "$RUNNER_TEMP/sealed"
+      - name: Upload the sealed logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ota-logs-revoke
+          path: ${{ runner.temp }}/sealed/
+          retention-days: 7
+          if-no-files-found: ignore

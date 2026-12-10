@@ -12,8 +12,10 @@ name: Play
 # artifact, uploaded in the Play Console by hand.
 #
 #   prepare  the app's commit, the phone-control commit it pins, the gate's
-#            jobs, and that the version's sources are published (a
-#            rehearsal goes on without them)
+#            jobs, that the version's sources are published (a rehearsal
+#            goes on without them), and that the app's native side is the
+#            one the version's ota.json holds, when it has one: play's
+#            bundle must take the same patches as the GitHub APKs (always)
 #   gate     every check the app has, fast and full, in parallel jobs
 #   build    stage what the bundle ships (each binary checked by the hash
 #            the app's tree pins), build it unsigned, seal it for the sign

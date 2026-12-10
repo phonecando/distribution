@@ -16,9 +16,11 @@ name: Release
 #            app's tree pins), build lite + full with the debug key, seal
 #            the stage for the sign job (RELEASE_STAGE_KEY, which only the
 #            two environments hold); runs beside the gate
-#   sign     once the gate is green: open the stage, sign. publish on: with
-#            our key, upload the draft, attest the APKs, the staged binaries'
-#            SHA256SUMS and the phone-control commit they were built with,
+#   sign     once the gate is green: open the stage, write the release's
+#            first ota.json (the APKs' native fingerprint, no patches yet:
+#            ota.yml adds them), sign. publish on: with our key, upload the
+#            draft, attest the APKs, the staged binaries' SHA256SUMS, the
+#            phone-control commit they were built with and ota.json,
 #            keep the build's symbols sealed for us (an artifact
 #            ./manage release fetches and deletes), publish. publish off
 #            (a rehearsal): with a throwaway key, nothing attested or
@@ -414,8 +416,9 @@ jobs:
           PHONECANDO_KEY_PASSWORD: ${{ inputs.publish && secrets.PHONECANDO_KEY_PASSWORD || '' }}
         run: bash ../distribution/.github/release/step.sh sign ./manage release --ci sign "$RUNNER_TEMP/stage/stage.sealed"
       # The exact files the draft carries: both APKs, the SHA256SUMS of the
-      # binaries built elsewhere that they carry, and the phone-control
-      # commit they were built with. Anyone can check a download with
+      # binaries built elsewhere that they carry, the phone-control commit
+      # they were built with and the first ota.json (ota.yml replaces it,
+      # attested again, with each patch). Anyone can check a download with
       # `gh attestation verify <file> --repo <this repo>`.
       - name: Attest the release files
         if: ${{ inputs.publish }}

@@ -23,6 +23,7 @@ Each release carries:
 | `latest.json` | What the app reads to find an update. |
 | `phonecando-<version>-binaries.SHA256SUMS` | The SHA-256 of every prebuilt binary the APKs carry. |
 | `phonecando-<version>-phone-control.txt` | The phone-control commit the APKs were built with. |
+| `ota.json`, `phonecando-<version>-patch<n>-<channel>.zip` | The release's JS-only patches, if it has any: what the app downloads to update its screens without a new APK. |
 | `phonecando-gcc-*-source.tar.gz`, `phonecando-linux-default-*-sources-*` | The complete source of the GPL and LGPL parts the APKs ship. |
 
 Android 12 or newer, arm64.
@@ -56,6 +57,19 @@ app's code.
 already released here, and publishes nothing: after the same approval it
 signs the bundle with our Play upload key, attests it and keeps it as the
 run's artifact for us to upload to Google Play.
+
+`ota.yml` makes a patch for a release already published here: it builds
+only the app's JS, its images and the Dashboard's web build (native code
+never changes by a patch), and only from app code whose native side is
+exactly the release's (`ota.json` names it). After the same approval it
+signs each patch with our OTA key, whose public half the release's APKs
+carry, attests the zips and the new `ota.json` and adds them to the
+release. It also revokes a patch: phones then go back to the one before
+or to the APK's own JS. Check a patch the same way:
+
+```sh
+gh attestation verify phonecando-<version>-patch<n>-full.zip --repo phonecando/distribution
+```
 
 ## Bugs, ideas and questions
 
